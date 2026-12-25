@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
+import { hasDraftContent, sameDraft, type ComposeDraft } from "./compose-draft";
 import {
   createIdempotencyKeys,
   createSendLock,
@@ -33,6 +34,7 @@ const INACTIVE_PANE_BORDER_COLOR = "#414868";
 const MAX_INLINE_IMAGES = 4;
 const INLINE_IMAGE_WIDTH = 48;
 const INLINE_IMAGE_HEIGHT = 18;
+const QUIT_NOTICE = "Unsent draft! Press again to quit";
 
 type AttachmentSummary = {
   id: string;
@@ -1014,6 +1016,7 @@ function App() {
   const [composeSubject, setComposeSubject] = useState("");
   const [composeAttachmentPaths, setComposeAttachmentPaths] = useState("");
   const [composeBodySeed, setComposeBodySeed] = useState("");
+  const [composeDraft, setComposeDraft] = useState<ComposeDraft | null>(null);
   const [composeSendState, setComposeSendState] = useState<
     "idle" | "sending" | "sent" | "error"
   >("idle");
@@ -1037,6 +1040,8 @@ function App() {
   const composeSubjectRef = useRef<InputRenderable | null>(null);
   const composeAttachmentsRef = useRef<InputRenderable | null>(null);
   const composeBodyRef = useRef<TextareaRenderable | null>(null);
+  const pendingDiscardRef = useRef<ComposeDraft | null>(null);
+  const defaultComposeFromRef = useRef("");
   const searchInputRef = useRef<InputRenderable | null>(null);
   const searchScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const replyDetailsRequestedRef = useRef<Set<string>>(new Set());
@@ -1197,7 +1202,11 @@ function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (!notification) return;
+    if (!notification) {
+      // The prompt is gone, so the next Ctrl-X has to ask again.
+      pendingDiscardRef.current = null;
+      return;
+    }
 
     const timeout = setTimeout(() => {
       setNotification((current) =>
@@ -1289,8 +1298,8 @@ function App() {
   useEffect(() => {
     setAttachmentModalOpen(false);
     setReplyModalOpen(false);
-    // A refresh can change the selection mid-send; keep the email if it fails.
-    if (!sendLock.isSending()) setComposeModalOpen(false);
+    // A new email does not belong to the selection, so loading or refreshing the
+    // inbox must leave the compose window open.
     setSearchModalOpen(false);
     setReplyField("body");
     setReplySendState("idle");
@@ -1482,9 +1491,10 @@ function App() {
   }, [attachmentsByEmailId, notify, selectedEmail]);
 
   const saveReplyDraft = useCallback(() => {
-    if (!selectedEmail) return;
+    // Without the body field the reply is already closed and its draft saved.
+    if (!selectedEmail || !replyTextareaRef.current) return;
 
-    const draft = replyTextareaRef.current?.plainText ?? "";
+    const draft = replyTextareaRef.current.plainText;
     const attachmentPaths = selectedEmail
       ? (replyAttachmentsRef.current?.value ??
         replyAttachmentPathsByEmailId[selectedEmail.id] ??
@@ -1503,6 +1513,12 @@ function App() {
       notify("success", "Reply draft saved");
     }
   }, [notify, selectedEmail]);
+
+  const closeReplyModal = useCallback(() => {
+    if (blockedBySend()) return;
+    saveReplyDraft();
+    setReplyModalOpen(false);
+  }, [blockedBySend, saveReplyDraft]);
 
   const openReplyModal = useCallback(() => {
     if (!selectedEmail || blockedBySend()) return;
@@ -1658,19 +1674,69 @@ function App() {
 
     const defaultFrom =
       process.env.POP_FROM?.trim() || selectedEmail?.to?.[0] || "";
+    const draftFrom = composeDraft?.from.trim() ? composeDraft.from : "";
+    const from = draftFrom || defaultFrom;
+    // The selection can change while a draft exists; keep comparing its sender
+    // with the default it started from.
+    if (!draftFrom) defaultComposeFromRef.current = defaultFrom;
 
     setAttachmentModalOpen(false);
     setReplyModalOpen(false);
     setSearchModalOpen(false);
-    setComposeFrom(defaultFrom);
-    setComposeTo("");
-    setComposeSubject("");
-    setComposeAttachmentPaths("");
-    setComposeBodySeed("");
+    setComposeFrom(from);
+    setComposeTo(composeDraft?.to ?? "");
+    setComposeSubject(composeDraft?.subject ?? "");
+    setComposeAttachmentPaths(composeDraft?.attachmentPaths ?? "");
+    setComposeBodySeed(composeDraft?.body ?? "");
     setComposeSendState("idle");
-    setComposeField(defaultFrom ? "to" : "from");
+    setComposeField(from ? "to" : "from");
+    pendingDiscardRef.current = null;
     setComposeModalOpen(true);
-  }, [blockedBySend, selectedEmail]);
+    if (composeDraft) notify("info", "Draft restored");
+  }, [blockedBySend, composeDraft, notify, selectedEmail]);
+
+  const readComposeFields = useCallback(
+    (): ComposeDraft => ({
+      from: composeFromRef.current?.value ?? composeFrom,
+      to: composeToRef.current?.value ?? composeTo,
+      subject: composeSubjectRef.current?.value ?? composeSubject,
+      attachmentPaths:
+        composeAttachmentsRef.current?.value ?? composeAttachmentPaths,
+      body: composeBodyRef.current?.plainText ?? "",
+    }),
+    [composeAttachmentPaths, composeFrom, composeSubject, composeTo],
+  );
+
+  const closeComposeModal = useCallback(() => {
+    // Without the body field the window is already closed and its draft saved.
+    if (!composeBodyRef.current || blockedBySend()) return;
+
+    const fields = readComposeFields();
+    const hasContent = hasDraftContent(fields, defaultComposeFromRef.current);
+
+    setComposeDraft(hasContent ? fields : null);
+    setComposeModalOpen(false);
+    if (hasContent) notify("success", "Draft saved, press n to continue");
+  }, [blockedBySend, notify, readComposeFields]);
+
+  const discardComposedEmail = useCallback(() => {
+    if (!composeBodyRef.current || blockedBySend()) return;
+
+    const fields = readComposeFields();
+
+    if (
+      hasDraftContent(fields, defaultComposeFromRef.current) &&
+      !sameDraft(pendingDiscardRef.current, fields)
+    ) {
+      pendingDiscardRef.current = fields;
+      notify("info", "Press Ctrl-X again to discard this email");
+      return;
+    }
+
+    setComposeDraft(null);
+    setComposeModalOpen(false);
+    notify("info", "Email discarded");
+  }, [blockedBySend, notify, readComposeFields]);
 
   useEffect(() => {
     setSearchSelectedIndex((index) => clampIndex(index, searchResults.length));
@@ -1775,6 +1841,7 @@ function App() {
       });
 
       setComposeSendState("sent");
+      setComposeDraft(null);
       setComposeModalOpen(false);
       notify("success", `Email sent: ${response.id}`);
     } catch (error: unknown) {
@@ -1820,7 +1887,34 @@ function App() {
     }
   }, [notify, selectedAttachment, selectedEmail]);
 
+  const requestQuit = (repeated = false) => {
+    // A refresh can close the reply window mid-send, before its draft is saved.
+    const hasUnsent =
+      sendLock.isSending() ||
+      composeDraft !== null ||
+      [replyDraftsByEmailId, replyAttachmentPathsByEmailId].some((drafts) =>
+        Object.values(drafts).some((value) => value.trim() !== ""),
+      );
+
+    // Confirm only while the prompt is visible, and not by holding the key down.
+    if (hasUnsent && (repeated || notification?.message !== QUIT_NOTICE)) {
+      notify("info", QUIT_NOTICE);
+      return;
+    }
+
+    quit(0);
+  };
+
   useKeyboard((key) => {
+    const isQuitKey =
+      key.name === "q" ||
+      key.name === "escape" ||
+      (key.ctrl && key.name === "c");
+    // Any other key cancels a pending quit.
+    if (!isQuitKey && notification?.message === QUIT_NOTICE) {
+      setNotification(null);
+    }
+
     if (searchModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
@@ -1855,9 +1949,18 @@ function App() {
     }
 
     if (composeModalOpen) {
+      if (key.ctrl && key.name === "x") {
+        key.preventDefault();
+        // Holding the key down is not a second press.
+        if (!key.repeated) discardComposedEmail();
+        return;
+      }
+
+      pendingDiscardRef.current = null;
+
       if (key.name === "escape") {
         key.preventDefault();
-        if (!blockedBySend()) setComposeModalOpen(false);
+        closeComposeModal();
         return;
       }
 
@@ -1885,9 +1988,7 @@ function App() {
     if (replyModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
-        if (blockedBySend()) return;
-        saveReplyDraft();
-        setReplyModalOpen(false);
+        closeReplyModal();
         return;
       }
 
@@ -1996,13 +2097,9 @@ function App() {
       return;
     }
 
-    if (
-      key.name === "q" ||
-      key.name === "escape" ||
-      (key.ctrl && key.name === "c")
-    ) {
+    if (isQuitKey) {
       key.preventDefault();
-      quit(0);
+      requestQuit(key.repeated);
     }
 
     if (key.name === "r") {
@@ -2220,6 +2317,8 @@ function App() {
                 backgroundColor={selected ? "#1a1b26" : undefined}
                 onMouseDown={() => {
                   if (blockedBySend()) return;
+                  if (composeModalOpen) closeComposeModal();
+                  if (replyModalOpen) closeReplyModal();
                   setActivePane("inbox");
                   selectEmail(email);
                 }}
@@ -2507,9 +2606,16 @@ function App() {
           backgroundColor="#11111a"
           borderColor="#9ece6a"
         >
-          <text fg="#9ece6a" marginBottom={1}>
-            Compose
-          </text>
+          <box
+            flexDirection="row"
+            justifyContent="space-between"
+            marginBottom={1}
+          >
+            <text fg="#9ece6a">Compose</text>
+            <text fg="#565f89" truncate>
+              Esc save - Ctrl-X twice discard
+            </text>
+          </box>
           <box flexDirection="column" gap={1}>
             <box border paddingX={1} height={3}>
               <input
@@ -2636,6 +2742,7 @@ function App() {
       {notification ? (
         <box
           position="absolute"
+          zIndex={1}
           right={2}
           bottom={1}
           width={42}

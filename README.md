@@ -48,11 +48,12 @@ milo
 - Search emails with `/`.
 - Download received attachments to `~/Downloads`.
 - Compose new emails with `n`.
+- Close an unfinished email with `Esc` to keep it as a draft until you quit, then press `n` to continue.
 - Reply to selected emails with `r`.
 - Send email with `Ctrl-S`.
 - Send outgoing attachments from local file paths.
 - Refresh the inbox by clicking the Milo logo.
-- Quit with `q`, `Esc`, or `Ctrl-C`.
+- Quit with `q`, `Esc`, or `Ctrl-C`. If you have an unsent draft, press again to confirm.
 
 ## Keyboard Shortcuts
 
@@ -70,8 +71,9 @@ milo
 | `a` or `i`              | Show received attachments                                      |
 | `Tab` / `Shift-Tab`     | Move between compose/reply fields                              |
 | `Ctrl-S` / `Ctrl-Enter` | Send compose/reply email                                       |
-| `q`                     | Quit                                                           |
-| `Esc`                   | Close modal or quit                                            |
+| `Ctrl-X` twice          | Discard the email being composed                               |
+| `q`                     | Quit (press again if a draft is unsent)                        |
+| `Esc`                   | Close modal (keeps drafts) or quit                             |
 
 ## Attachments
 
