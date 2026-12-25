@@ -53,7 +53,7 @@ milo
 - Send email with `Ctrl-S`.
 - Send outgoing attachments from local file paths.
 - Refresh the inbox by clicking the Milo logo.
-- Quit with `q`, `Esc`, or `Ctrl-C`.
+- Quit with `q`, `Esc`, or `Ctrl-C`. If you have an unsent draft, press again to confirm.
 
 ## Keyboard Shortcuts
 
@@ -72,7 +72,7 @@ milo
 | `Tab` / `Shift-Tab`     | Move between compose/reply fields                              |
 | `Ctrl-S` / `Ctrl-Enter` | Send compose/reply email                                       |
 | `Ctrl-X` twice          | Discard the email being composed                               |
-| `q`                     | Quit                                                           |
+| `q`                     | Quit (press again if a draft is unsent)                        |
 | `Esc`                   | Close modal (keeps drafts) or quit                             |
 
 ## Attachments

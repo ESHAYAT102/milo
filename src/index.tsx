@@ -34,6 +34,7 @@ const INACTIVE_PANE_BORDER_COLOR = "#414868";
 const MAX_INLINE_IMAGES = 4;
 const INLINE_IMAGE_WIDTH = 48;
 const INLINE_IMAGE_HEIGHT = 18;
+const QUIT_NOTICE = "Unsent draft! Press again to quit";
 
 type AttachmentSummary = {
   id: string;
@@ -1201,7 +1202,11 @@ function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (!notification) return;
+    if (!notification) {
+      // The prompt is gone, so the next Ctrl-X has to ask again.
+      pendingDiscardRef.current = null;
+      return;
+    }
 
     const timeout = setTimeout(() => {
       setNotification((current) =>
@@ -1486,9 +1491,10 @@ function App() {
   }, [attachmentsByEmailId, notify, selectedEmail]);
 
   const saveReplyDraft = useCallback(() => {
-    if (!selectedEmail) return;
+    // Without the body field the reply is already closed and its draft saved.
+    if (!selectedEmail || !replyTextareaRef.current) return;
 
-    const draft = replyTextareaRef.current?.plainText ?? "";
+    const draft = replyTextareaRef.current.plainText;
     const attachmentPaths = selectedEmail
       ? (replyAttachmentsRef.current?.value ??
         replyAttachmentPathsByEmailId[selectedEmail.id] ??
@@ -1507,6 +1513,12 @@ function App() {
       notify("success", "Reply draft saved");
     }
   }, [notify, selectedEmail]);
+
+  const closeReplyModal = useCallback(() => {
+    if (blockedBySend()) return;
+    saveReplyDraft();
+    setReplyModalOpen(false);
+  }, [blockedBySend, saveReplyDraft]);
 
   const openReplyModal = useCallback(() => {
     if (!selectedEmail || blockedBySend()) return;
@@ -1875,7 +1887,34 @@ function App() {
     }
   }, [notify, selectedAttachment, selectedEmail]);
 
+  const requestQuit = (repeated = false) => {
+    // A refresh can close the reply window mid-send, before its draft is saved.
+    const hasUnsent =
+      sendLock.isSending() ||
+      composeDraft !== null ||
+      [replyDraftsByEmailId, replyAttachmentPathsByEmailId].some((drafts) =>
+        Object.values(drafts).some((value) => value.trim() !== ""),
+      );
+
+    // Confirm only while the prompt is visible, and not by holding the key down.
+    if (hasUnsent && (repeated || notification?.message !== QUIT_NOTICE)) {
+      notify("info", QUIT_NOTICE);
+      return;
+    }
+
+    quit(0);
+  };
+
   useKeyboard((key) => {
+    const isQuitKey =
+      key.name === "q" ||
+      key.name === "escape" ||
+      (key.ctrl && key.name === "c");
+    // Any other key cancels a pending quit.
+    if (!isQuitKey && notification?.message === QUIT_NOTICE) {
+      setNotification(null);
+    }
+
     if (searchModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
@@ -1912,7 +1951,8 @@ function App() {
     if (composeModalOpen) {
       if (key.ctrl && key.name === "x") {
         key.preventDefault();
-        discardComposedEmail();
+        // Holding the key down is not a second press.
+        if (!key.repeated) discardComposedEmail();
         return;
       }
 
@@ -1948,9 +1988,7 @@ function App() {
     if (replyModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
-        if (blockedBySend()) return;
-        saveReplyDraft();
-        setReplyModalOpen(false);
+        closeReplyModal();
         return;
       }
 
@@ -2059,13 +2097,9 @@ function App() {
       return;
     }
 
-    if (
-      key.name === "q" ||
-      key.name === "escape" ||
-      (key.ctrl && key.name === "c")
-    ) {
+    if (isQuitKey) {
       key.preventDefault();
-      quit(0);
+      requestQuit(key.repeated);
     }
 
     if (key.name === "r") {
@@ -2284,6 +2318,7 @@ function App() {
                 onMouseDown={() => {
                   if (blockedBySend()) return;
                   if (composeModalOpen) closeComposeModal();
+                  if (replyModalOpen) closeReplyModal();
                   setActivePane("inbox");
                   selectEmail(email);
                 }}

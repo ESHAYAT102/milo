@@ -13,13 +13,16 @@ type Sent = {
   text: string;
   attachments?: { filename: string; content: string }[];
 };
-type LogEntry = { type: string; body?: Sent };
+type LogEntry = { type: string; key?: string; body?: Sent };
 
 const root = join(import.meta.dir, "..");
 const TAB = "\t";
 const ESC = "\x1b";
 const SEND = "\x13";
 const DISCARD = "\x18";
+const CTRL_C = "\x03";
+const LOGO = "\x1b[<0;5;3M\x1b[<0;5;3m";
+const SECOND_ROW = "\x1b[<0;10;14M\x1b[<0;10;14m";
 
 async function withApp(
   run: (app: App) => Promise<void>,
@@ -183,6 +186,13 @@ test("a draft keeps every field and is cleared only by a successful send", async
       if (outcome !== "ok") await app.type(ESC);
     }
 
+    // Only the retry after the timeout may be the same email to Resend.
+    const [rejected, timedOut, retried] = app
+      .log()
+      .flatMap((entry) => (entry.body ? [entry.key] : []));
+    assert.notEqual(rejected, timedOut);
+    assert.equal(timedOut, retried);
+
     // The next email starts empty, so it cannot be sent.
     await app.type("n", SEND);
     await app.pause(300);
@@ -246,4 +256,100 @@ test("emptying a draft after the default sender changes removes it", async () =>
     assert.doesNotMatch(app.output.slice(before), /restored/);
     assert.equal((await app.send()).from, "other@example.com");
   }, {});
+}, 30_000);
+
+for (const [name, key] of [["q", "q"], ["Esc", ESC], ["Ctrl-C", CTRL_C]] as const) {
+  test(`quitting with ${name} asks first only when a draft is unsent`, async () => {
+    await withApp(async (app) => {
+      await app.loadInbox("ok");
+      await app.type(key);
+      await app.until(() => app.process.exitCode === 0, "an immediate quit");
+    });
+
+    for (const draft of [fill, ["r", "My reply"], ["r", TAB, "note.txt"]]) {
+      await withApp(async (app) => {
+        await app.loadInbox("ok");
+        await app.type(...draft, ESC, key);
+        assert.match(app.output, /Press again to quit/);
+        // Another key cancels the prompt.
+        await app.type("j", key);
+        assert.equal(app.process.exitCode, null);
+
+        await app.type(key);
+        await app.until(() => app.process.exitCode === 0, "a confirmed quit");
+      });
+    }
+  }, 60_000);
+}
+
+test("prompts expire, and sending the draft makes quitting immediate", async () => {
+  await withApp(async (app) => {
+    await app.loadInbox("ok");
+    await app.type(...fill, DISCARD);
+    await app.pause(3800);
+    await app.type(DISCARD, ESC, "q");
+    await app.pause(3800);
+    await app.type("q");
+    assert.equal(app.process.exitCode, null);
+
+    await app.type("n");
+    assert.equal((await app.send()).text, "First line");
+    await app.type("q");
+    await app.until(() => app.process.exitCode === 0, "an immediate quit");
+  });
+}, 30_000);
+
+test("nothing closes or discards an email while it is being sent", async () => {
+  await withApp(async (app) => {
+    await app.loadInbox("ok");
+    app.set("send", "wait");
+    await app.type(...fill);
+    await app.send();
+    await app.type(DISCARD, DISCARD, ESC, SECOND_ROW, SEND, CTRL_C);
+    app.set("send", "fail");
+    await app.pause(300);
+    await app.type(ESC, "n");
+    assert.equal(app.sent().length, 1);
+    assert.equal((await app.send()).text, "First line");
+  });
+}, 30_000);
+
+test("clicking an inbox row keeps compose and reply drafts apart", async () => {
+  await withApp(async (app) => {
+    await app.loadInbox("ok");
+    await app.type(...fill, SECOND_ROW, "r", "Reply two", "\x1b[<0;10;9M\x1b[<0;10;9m");
+    await app.type("r", "Reply one");
+    assert.deepEqual((await app.send()).to, ["one@example.com"]);
+    assert.equal(app.sent().at(-1)!.text, "Reply one");
+
+    await app.type(SECOND_ROW, "r");
+    const reply = await app.send();
+    assert.deepEqual(reply.to, ["two@example.com"]);
+    assert.equal(reply.text, "Reply two");
+
+    await app.type("n");
+    assert.equal((await app.send()).text, "First line");
+  });
+}, 30_000);
+
+test("a refresh that changes the selection keeps the email, even mid-send", async () => {
+  await withApp(async (app) => {
+    await app.loadInbox("ok");
+    await app.type(...fill);
+    app.set("inbox", "two");
+    await app.type(LOGO);
+    await app.until(() => app.count("list") === 2, "a refresh");
+    await app.type("!");
+    app.set("send", "wait");
+    await app.send();
+    app.set("inbox", "ok");
+    await app.type(LOGO);
+    await app.until(() => app.count("list") === 3, "a refresh");
+    app.set("send", "timeout");
+    await app.pause(300);
+    app.set("send", "ok");
+    assert.equal((await app.send()).text, "First line!");
+    const keys = app.log().flatMap((entry) => (entry.body ? [entry.key] : []));
+    assert.equal(keys[0], keys[1]);
+  });
 }, 30_000);

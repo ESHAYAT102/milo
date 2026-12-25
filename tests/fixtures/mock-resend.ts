@@ -25,8 +25,13 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   if (hostname !== "api.resend.com") throw new Error("Unexpected host");
 
   if (init?.method === "POST") {
-    const outcome = read("send");
-    log({ type: "send", outcome, body: JSON.parse(String(init.body)) });
+    let outcome = read("send");
+    const key = new Headers(init.headers).get("Idempotency-Key");
+    log({ type: "send", outcome, key, body: JSON.parse(String(init.body)) });
+    while (outcome === "wait") {
+      await Bun.sleep(10);
+      outcome = read("send");
+    }
     if (outcome === "timeout") {
       const error = new Error("The operation timed out.");
       error.name = "TimeoutError";
@@ -44,7 +49,8 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     if (read("inbox") === "fail") {
       return Response.json({ message: "inbox down" }, { status: 500 });
     }
-    return Response.json({ data: [email("one"), email("two")] });
+    const ids = read("inbox") === "two" ? ["two"] : ["one", "two"];
+    return Response.json({ data: ids.map(email) });
   }
 
   log({ type: "detail" });
