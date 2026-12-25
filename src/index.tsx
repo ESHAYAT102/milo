@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
+import { createSendLock } from "./send-lock";
 import type {
   InputRenderable,
   ScrollBoxRenderable,
@@ -999,6 +1000,7 @@ function App() {
   const [composeSendState, setComposeSendState] = useState<
     "idle" | "sending" | "sent" | "error"
   >("idle");
+  const [sendLock] = useState(createSendLock);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchSelectedIndex, setSearchSelectedIndex] = useState(0);
@@ -1506,10 +1508,11 @@ function App() {
       return;
     }
 
-    setReplySendState("sending");
-    notify("info", "Sending reply...");
-
+    const release = sendLock.tryAcquire();
+    if (!release) return;
     try {
+      setReplySendState("sending");
+      notify("info", "Sending reply...");
       const attachments = await buildOutgoingAttachments(attachmentPaths);
       const replyHeaders = selectedParentMessageId
         ? {
@@ -1571,6 +1574,8 @@ function App() {
 
       setReplySendState("error");
       notify("error", message);
+    } finally {
+      release();
     }
   }, [
     notify,
@@ -1580,6 +1585,7 @@ function App() {
     replyToAddress,
     selectedEmail,
     selectedParentMessageId,
+    sendLock,
     sentRepliesByEmailId,
   ]);
 
@@ -1706,10 +1712,11 @@ function App() {
       return;
     }
 
-    setComposeSendState("sending");
-    notify("info", "Sending email...");
-
+    const release = sendLock.tryAcquire();
+    if (!release) return;
     try {
+      setComposeSendState("sending");
+      notify("info", "Sending email...");
       const attachments = await buildOutgoingAttachments(
         composeAttachmentPaths,
       );
@@ -1730,8 +1737,10 @@ function App() {
 
       setComposeSendState("error");
       notify("error", message);
+    } finally {
+      release();
     }
-  }, [composeAttachmentPaths, composeFrom, composeSubject, composeTo, notify]);
+  }, [composeAttachmentPaths, composeFrom, composeSubject, composeTo, notify, sendLock]);
 
   const downloadSelectedAttachment = useCallback(async () => {
     if (!selectedEmail || !selectedAttachment) return;
@@ -1802,7 +1811,7 @@ function App() {
     if (composeModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
-        setComposeModalOpen(false);
+        if (!sendLock.isSending()) setComposeModalOpen(false);
         return;
       }
 
@@ -1830,6 +1839,7 @@ function App() {
     if (replyModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
+        if (sendLock.isSending()) return;
         saveReplyDraft();
         setReplyModalOpen(false);
         return;
