@@ -48,6 +48,7 @@ milo
 - Search emails with `/`.
 - Download received attachments to `~/Downloads`.
 - Compose new emails with `n`.
+- Close an unfinished email with `Esc` to keep it as a draft until you quit, then press `n` to continue.
 - Reply to selected emails with `r`.
 - Send email with `Ctrl-S`.
 - Send outgoing attachments from local file paths.
@@ -70,8 +71,9 @@ milo
 | `a` or `i`              | Show received attachments                                      |
 | `Tab` / `Shift-Tab`     | Move between compose/reply fields                              |
 | `Ctrl-S` / `Ctrl-Enter` | Send compose/reply email                                       |
+| `Ctrl-X` twice          | Discard the email being composed                               |
 | `q`                     | Quit                                                           |
-| `Esc`                   | Close modal or quit                                            |
+| `Esc`                   | Close modal (keeps drafts) or quit                             |
 
 ## Attachments
 
