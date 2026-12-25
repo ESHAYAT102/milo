@@ -5,12 +5,17 @@ import { createRoot, useKeyboard } from "@opentui/react";
 import { Jimp } from "jimp";
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
-import { createSendLock } from "./send-lock";
+import {
+  createIdempotencyKeys,
+  createSendLock,
+  isDefiniteRejection,
+  sendTimeoutMs,
+} from "./send-lock";
 import type {
   InputRenderable,
   ScrollBoxRenderable,
@@ -216,24 +221,30 @@ async function resendRequest<T>(path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function resendPost<T>(path: string, body: unknown): Promise<T> {
+const sendKeys = createIdempotencyKeys();
+
+async function resendPost<T>(path: string, payload: unknown): Promise<T> {
   const key = apiKey();
 
   if (!key) {
     throw new Error("RESEND_API_KEY is not set in this shell.");
   }
 
+  const body = JSON.stringify(payload);
   const response = await fetch(`${RESEND_API_BASE}${path}`, {
     method: "POST",
+    signal: AbortSignal.timeout(sendTimeoutMs(body.length)),
     headers: {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
+      "Idempotency-Key": sendKeys.keyFor(body),
       "User-Agent": "milo-tui/1.0",
     },
-    body: JSON.stringify(body),
+    body,
   });
 
   if (!response.ok) {
+    if (isDefiniteRejection(response.status)) sendKeys.settle(body);
     let message = `${response.status} ${response.statusText}`;
 
     try {
@@ -249,7 +260,9 @@ async function resendPost<T>(path: string, body: unknown): Promise<T> {
     throw new Error(message);
   }
 
-  return (await response.json()) as T;
+  const result = (await response.json()) as T;
+  sendKeys.settle(body);
+  return result;
 }
 
 async function listReceivedEmails(): Promise<EmailSummary[]> {
@@ -895,6 +908,10 @@ async function buildOutgoingAttachments(
   return await Promise.all(
     paths.map(async (path) => {
       const expandedPath = expandHomePath(path);
+      // Reading a pipe or device could block the send forever.
+      if (!(await stat(expandedPath)).isFile()) {
+        throw new Error(`Not a file: ${path}`);
+      }
       const content = await readFile(expandedPath);
 
       return {
@@ -1001,6 +1018,8 @@ function App() {
     "idle" | "sending" | "sent" | "error"
   >("idle");
   const [sendLock] = useState(createSendLock);
+  const releaseSendRef = useRef<(() => void) | null>(null);
+  const [finishedSends, setFinishedSends] = useState(0);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchSelectedIndex, setSearchSelectedIndex] = useState(0);
@@ -1119,6 +1138,24 @@ function App() {
   const notify = useCallback((tone: Notification["tone"], message: string) => {
     setNotification({ id: Date.now(), tone, message });
   }, []);
+
+  // Release only after the result has rendered. Until then the key handler still
+  // sees the open modal, and a queued Ctrl+S would send the same email again.
+  const finishSend = useCallback((release: () => void) => {
+    releaseSendRef.current = release;
+    setFinishedSends((count) => count + 1);
+  }, []);
+
+  useEffect(() => {
+    releaseSendRef.current?.();
+    releaseSendRef.current = null;
+  }, [finishedSends]);
+
+  const blockedBySend = useCallback(() => {
+    if (!sendLock.isSending()) return false;
+    notify("info", "Still sending, please wait...");
+    return true;
+  }, [notify, sendLock]);
 
   const syncSelectedDetailScroll = useCallback(() => {
     const scrollbox = detailScrollRef.current;
@@ -1252,7 +1289,8 @@ function App() {
   useEffect(() => {
     setAttachmentModalOpen(false);
     setReplyModalOpen(false);
-    setComposeModalOpen(false);
+    // A refresh can change the selection mid-send; keep the email if it fails.
+    if (!sendLock.isSending()) setComposeModalOpen(false);
     setSearchModalOpen(false);
     setReplyField("body");
     setReplySendState("idle");
@@ -1467,7 +1505,7 @@ function App() {
   }, [notify, selectedEmail]);
 
   const openReplyModal = useCallback(() => {
-    if (!selectedEmail) return;
+    if (!selectedEmail || blockedBySend()) return;
 
     setAttachmentModalOpen(false);
     setComposeModalOpen(false);
@@ -1475,7 +1513,7 @@ function App() {
     setReplyField("body");
     setReplySendState("idle");
     setReplyModalOpen(true);
-  }, [selectedEmail]);
+  }, [blockedBySend, selectedEmail]);
 
   const focusNextReplyField = useCallback(() => {
     setReplyField((field) =>
@@ -1572,12 +1610,18 @@ function App() {
       const message =
         error instanceof Error ? error.message : "Failed to send reply.";
 
+      // A refresh may have closed the modal mid-send; keep the text.
+      setReplyDraftsByEmailId((current) => ({
+        ...current,
+        [selectedEmail.id]: replyTextareaRef.current?.plainText ?? body,
+      }));
       setReplySendState("error");
       notify("error", message);
     } finally {
-      release();
+      finishSend(release);
     }
   }, [
+    finishSend,
     notify,
     replyAttachmentPathsByEmailId,
     replyFromAddress,
@@ -1610,6 +1654,8 @@ function App() {
   }, []);
 
   const openComposeModal = useCallback(() => {
+    if (blockedBySend()) return;
+
     const defaultFrom =
       process.env.POP_FROM?.trim() || selectedEmail?.to?.[0] || "";
 
@@ -1624,7 +1670,7 @@ function App() {
     setComposeSendState("idle");
     setComposeField(defaultFrom ? "to" : "from");
     setComposeModalOpen(true);
-  }, [selectedEmail]);
+  }, [blockedBySend, selectedEmail]);
 
   useEffect(() => {
     setSearchSelectedIndex((index) => clampIndex(index, searchResults.length));
@@ -1738,9 +1784,9 @@ function App() {
       setComposeSendState("error");
       notify("error", message);
     } finally {
-      release();
+      finishSend(release);
     }
-  }, [composeAttachmentPaths, composeFrom, composeSubject, composeTo, notify, sendLock]);
+  }, [composeAttachmentPaths, composeFrom, composeSubject, composeTo, finishSend, notify, sendLock]);
 
   const downloadSelectedAttachment = useCallback(async () => {
     if (!selectedEmail || !selectedAttachment) return;
@@ -1811,7 +1857,7 @@ function App() {
     if (composeModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
-        if (!sendLock.isSending()) setComposeModalOpen(false);
+        if (!blockedBySend()) setComposeModalOpen(false);
         return;
       }
 
@@ -1839,7 +1885,7 @@ function App() {
     if (replyModalOpen) {
       if (key.name === "escape") {
         key.preventDefault();
-        if (sendLock.isSending()) return;
+        if (blockedBySend()) return;
         saveReplyDraft();
         setReplyModalOpen(false);
         return;
@@ -2173,6 +2219,7 @@ function App() {
                 marginBottom={1}
                 backgroundColor={selected ? "#1a1b26" : undefined}
                 onMouseDown={() => {
+                  if (blockedBySend()) return;
                   setActivePane("inbox");
                   selectEmail(email);
                 }}
